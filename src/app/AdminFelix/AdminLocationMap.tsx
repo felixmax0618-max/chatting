@@ -56,7 +56,6 @@ export default function AdminLocationMap({
       style: "https://tiles.openfreemap.org/styles/liberty",
       center: [-98.5, 39.8],
       zoom: 2.4,
-      projection: { type: "globe" },
       renderWorldCopies: false,
       minZoom: 1.5,
       maxZoom: 19,
