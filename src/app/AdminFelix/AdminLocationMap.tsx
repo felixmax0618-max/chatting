@@ -60,7 +60,7 @@ export default function AdminLocationMap({
       renderWorldCopies: false,
       minZoom: 1.5,
       maxZoom: 19,
-      attributionControl: true,
+      attributionControl: {},
     });
 
     mapRef.current = map;
