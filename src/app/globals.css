@@ -14,3 +14,183 @@
 @media(max-width:760px){.messengerLayout{grid-template-columns:1fr}.conversationSidebar{order:1}.conversationPanel{order:2}.conversationSidebar{max-height:310px;overflow:auto}.conversationPanel .chatBox{min-height:45vh}.chatWorkspace{padding:0 12px}.chatSignedIn{max-width:120px;text-align:right}}
 
 .locationConsent{display:flex;align-items:flex-start;gap:8px;color:var(--muted);font-size:10px;line-height:1.55}.locationConsent input{width:auto;margin:2px 0 0;accent-color:#57e6b1;flex:0 0 auto}
+
+/* Photo messenger improvements */
+.conversationPanel .chatBox {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  padding: 20px;
+  background: linear-gradient(160deg, #101b2d, #0b1422);
+}
+
+.messageRow {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+}
+
+.messageOwn {
+  justify-content: flex-end;
+}
+
+.messageOther {
+  justify-content: flex-start;
+}
+
+.messageBubble {
+  max-width: min(76%, 520px);
+  min-width: 90px;
+  padding: 11px 14px;
+  border: 1px solid #2a3d58;
+  border-radius: 16px;
+  overflow: hidden;
+  background: #17263c;
+  box-shadow: 0 5px 16px rgba(0,0,0,.12);
+}
+
+.messageOwn .messageBubble {
+  background: linear-gradient(145deg, #244b58, #193b4a);
+  border-color: #347363;
+  border-bottom-right-radius: 5px;
+}
+
+.messageOther .messageBubble {
+  border-bottom-left-radius: 5px;
+}
+
+.messageMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.messageMeta b {
+  color: #80e8c2;
+  font-size: 11px;
+}
+
+.messageMeta small {
+  color: #9cacc2;
+  font-size: 9px;
+}
+
+.messageBubble p {
+  margin: 5px 0 0;
+  color: #f0f5ff;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.messageImage {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  max-height: 340px;
+  margin-top: 8px;
+  border-radius: 10px;
+  object-fit: contain;
+  background: #080d18;
+}
+
+.photoPreview {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+  padding: 10px;
+  border: 1px solid #344967;
+  border-radius: 11px;
+  background: #101b2b;
+}
+
+.photoPreview img {
+  width: 58px;
+  height: 58px;
+  border-radius: 8px;
+  object-fit: cover;
+}
+
+.photoPreview div {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.photoPreview b {
+  overflow: hidden;
+  color: #eaf2ff;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.photoPreview small {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.removePhoto,
+.photoButton {
+  border: 1px solid #3a506e;
+  border-radius: 9px;
+  padding: 10px 13px;
+  color: #dce8fb;
+  background: #1a2b43;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.removePhoto:disabled,
+.photoButton:disabled {
+  opacity: .5;
+  cursor: wait;
+}
+
+.photoFileInput {
+  display: none !important;
+}
+
+.conversationPanel .sendForm {
+  align-items: center;
+  gap: 8px;
+}
+
+.conversationPanel .sendForm input[aria-label="Message"] {
+  min-width: 0;
+}
+
+@media(max-width:600px) {
+  .messageBubble {
+    max-width: 88%;
+  }
+
+  .conversationPanel .chatBox {
+    padding: 12px;
+  }
+
+  .conversationPanel .sendForm {
+    flex-wrap: wrap;
+  }
+
+  .conversationPanel .sendForm input[aria-label="Message"] {
+    flex: 1 1 100%;
+    order: 1;
+  }
+
+  .conversationPanel .sendForm .photoButton {
+    order: 2;
+  }
+
+  .conversationPanel .sendForm .primary {
+    flex: 1;
+    order: 3;
+  }
+}

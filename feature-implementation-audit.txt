@@ -1,0 +1,1585 @@
+=== IMPLEMENTATION AUDIT ===
+
+
+========== server.js ==========
+
+const next = require("next");
+const { createServer } = require("http");
+const { Server } = require("socket.io");
+const { PrismaClient } = require("@prisma/client");
+
+const prisma = new PrismaClient();
+
+const visitorSockets = new Map();
+const userSockets = new Map();
+const userMessageTimes = new Map();
+
+function allowMessage(userId) {
+  const now = Date.now();
+  const recent = (userMessageTimes.get(userId) || [])
+    .filter(time => now - time < 60000);
+
+  const lastFiveSeconds = recent.filter(time => now - time < 5000).length;
+
+  if (recent.length >= 30 || lastFiveSeconds >= 5) {
+    userMessageTimes.set(userId, recent);
+    return false;
+  }
+
+  recent.push(now);
+  userMessageTimes.set(userId, recent);
+  return true;
+}
+
+setInterval(() => {
+  const now = Date.now();
+
+  for (const [userId, times] of userMessageTimes) {
+    const active = times.filter(time => now - time < 60000);
+
+    if (active.length) {
+      userMessageTimes.set(userId, active);
+    } else {
+      userMessageTimes.delete(userId);
+    }
+  }
+}, 60000).unref();
+const dev = process.env.NODE_ENV !== "production";
+const hostname = "0.0.0.0";
+const port = Number(process.env.PORT || 3000);
+
+function getCookie(cookieHeader, name) {
+  if (!cookieHeader) return null;
+
+  const item = cookieHeader
+    .split(";")
+    .map(value => value.trim())
+    .find(value => value.startsWith(`${name}=`));
+
+  if (!item) return null;
+
+  try {
+    return decodeURIComponent(item.slice(name.length + 1));
+  } catch {
+    return null;
+  }
+}
+
+function sendAck(ack, result) {
+  if (typeof ack === "function") ack(result);
+}
+
+async function ensureGlobalRoom() {
+  let room = await prisma.room.findFirst({
+    where: { isGlobal: true },
+    select: { id: true }
+  });
+
+  if (!room) {
+    const legacy = await prisma.room.findFirst({
+      orderBy: { createdAt: "asc" },
+      select: { id: true }
+    });
+
+    if (legacy) {
+      room = await prisma.room.update({
+        where: { id: legacy.id },
+        data: { isGlobal: true, name: "Everyone" },
+        select: { id: true }
+      });
+    } else {
+      room = await prisma.room.create({
+        data: { name: "Everyone", isGlobal: true },
+        select: { id: true }
+      });
+    }
+  }
+
+  return room;
+}
+
+async function canAccessRoom(roomId, userId) {
+  const room = await prisma.room.findUnique({
+    where: { id: roomId },
+    select: { id: true, isGlobal: true }
+  });
+
+  if (!room) return false;
+  if (room.isGlobal) return true;
+
+  const member = await prisma.roomMember.findUnique({
+    where: {
+      roomId_userId: { roomId, userId }
+    },
+    select: { id: true }
+  });
+
+  return Boolean(member);
+}
+
+async function main() {
+  const app = next({ dev, hostname, port });
+  const handle = app.getRequestHandler();
+
+  await app.prepare();
+
+  const httpServer = createServer((req, res) => {
+    handle(req, res);
+  });
+
+  const io = new Server(httpServer, {
+    path: "/socket.io",
+    transports: ["websocket", "polling"]
+  });
+
+  // Authenticate registered users or identify an existing visitor.
+  io.use(async (socket, nextAuth) => {
+    try {
+      const secret = process.env.SESSION_SECRET;
+
+      if (!secret || secret.length < 32) {
+        throw new Error("SESSION_SECRET is not configured.");
+      }
+
+      const token = getCookie(socket.request.headers.cookie, "fgc_session");
+
+      if (token) {
+        const { jwtVerify } = await import("jose");
+        const { payload } = await jwtVerify(
+          token,
+          new TextEncoder().encode(secret)
+        );
+
+        if (typeof payload.userId !== "string") {
+          throw new Error("Invalid session.");
+        }
+
+        socket.data.userId = payload.userId;
+      } else {
+        const visitorSessionKey = getCookie(
+          socket.request.headers.cookie,
+          "fgc_visitor"
+        );
+
+        if (!visitorSessionKey) {
+          throw new Error("Visitor session required.");
+        }
+
+        const visitor = await prisma.visitor.findUnique({
+          where: { sessionKey: visitorSessionKey },
+          select: { id: true }
+        });
+
+        if (!visitor) {
+          throw new Error("Unknown visitor.");
+        }
+
+        socket.data.visitorSessionKey = visitorSessionKey;
+      }
+
+      nextAuth();
+    } catch {
+      nextAuth(new Error("Authentication required."));
+    }
+  });
+
+  io.on("connection", socket => {
+    const userId = socket.data.userId;
+    const visitorSessionKey = getCookie(socket.request.headers.cookie, "fgc_visitor");
+
+    if (visitorSessionKey) {
+      let sockets = visitorSockets.get(visitorSessionKey);
+      if (!sockets) {
+        sockets = new Set();
+        visitorSockets.set(visitorSessionKey, sockets);
+      }
+      sockets.add(socket.id);
+
+      prisma.visitor.updateMany({
+        where: { sessionKey: visitorSessionKey },
+        data: { online: true, lastSeen: new Date() }
+      }).catch(error => console.error("Visitor online update error:", error));
+    }
+
+    console.log("Chat socket connected:", socket.id);
+
+    // Join a public or private conversation after authorization.
+    socket.on("chat:join", async (payload = {}, ack) => {
+      if (!userId) return sendAck(ack, { ok: false, error: "Please sign in to chat." });
+      try {
+        let roomId = payload.roomId;
+
+        if (!roomId || typeof roomId !== "string") {
+          const global = await ensureGlobalRoom();
+          roomId = global.id;
+        }
+
+        if (!(await canAccessRoom(roomId, userId))) {
+          return sendAck(ack, {
+            ok: false,
+            error: "Conversation access denied."
+          });
+        }
+
+        await socket.join(`room:${roomId}`);
+
+        sendAck(ack, { ok: true, roomId });
+      } catch (error) {
+        console.error("Chat join error:", error);
+
+        sendAck(ack, {
+          ok: false,
+          error: "Could not join conversation."
+        });
+      }
+    });
+
+    // Save the message first, then immediately broadcast it.
+    socket.on("chat:send", async (payload = {}, ack) => {
+      if (!userId) return sendAck(ack, { ok: false, error: "Please sign in to chat." });
+      try {
+        const body = payload.body;
+        let roomId = payload.roomId;
+
+        if (typeof body !== "string" ||
+            !body.trim() ||
+            body.length > 2000) {
+          return sendAck(ack, {
+            ok: false,
+            error: "Invalid message."
+          });
+        }
+
+        if (!roomId || typeof roomId !== "string") {
+          const global = await ensureGlobalRoom();
+          roomId = global.id;
+        }
+
+        if (!socket.rooms.has(`room:${roomId}`)) {
+          return sendAck(ack, {
+            ok: false,
+            error: "Join the conversation first."
+          });
+        }
+
+        if (!(await canAccessRoom(roomId, userId))) {
+          return sendAck(ack, {
+            ok: false,
+            error: "Conversation access denied."
+          });
+        }
+
+        if (!allowMessage(userId)) {
+          return sendAck(ack, {
+            ok: false,
+            error: "You are sending messages too quickly. Please wait."
+          });
+        }
+        const message = await prisma.message.create({
+          data: {
+            body: body.trim(),
+            roomId,
+            userId
+          },
+          include: {
+            user: {
+              select: {
+                id: true,
+                username: true
+              }
+            }
+          }
+        });
+
+        io.to(`room:${roomId}`).emit("chat:new", message);
+
+        sendAck(ack, {
+          ok: true,
+          message
+        });
+      } catch (error) {
+        console.error("Chat send error:", error);
+
+        sendAck(ack, {
+          ok: false,
+          error: "Message could not be sent."
+        });
+      }
+    });
+
+    socket.on("disconnect", async () => {
+      console.log("Chat socket disconnected:", socket.id);
+      if (visitorSessionKey) {
+        const sockets = visitorSockets.get(visitorSessionKey);
+
+        if (sockets) {
+          sockets.delete(socket.id);
+
+          if (sockets.size === 0) {
+            visitorSockets.delete(visitorSessionKey);
+
+            try {
+              await prisma.visitor.updateMany({
+                where: { sessionKey: visitorSessionKey },
+                data: { online: false, lastSeen: new Date() }
+              });
+            } catch (error) {
+              console.error("Visitor offline update error:", error);
+            }
+          }
+        }
+      }
+    });
+  });
+
+  httpServer.listen(port, hostname, () => {
+    console.log(`Chat server ready at http://${hostname}:${port}`);
+    console.log("Socket.IO real-time messaging enabled.");
+  });
+
+  async function shutdown() {
+    console.log("Shutting down chat server...");
+
+    io.close();
+
+    httpServer.close(async () => {
+      await prisma.$disconnect();
+      process.exit(0);
+    });
+  }
+
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}
+
+main().catch(async error => {
+  console.error("Server startup failed:", error);
+  await prisma.$disconnect();
+  process.exit(1);
+});
+
+
+========== prisma\schema.prisma ==========
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Visitor {
+  id          String   @id @default(cuid())
+  displayName String   @unique
+  sessionKey  String   @unique
+  firstSeen   DateTime @default(now())
+  lastSeen    DateTime @default(now())
+  online      Boolean  @default(true)
+  locations   LocationEvent[]
+}
+
+model User {
+  id           String   @id @default(cuid())
+  username     String   @unique
+  passwordHash String
+  createdAt    DateTime @default(now())
+  messages     Message[]
+  friendshipsSent Friendship[] @relation("FriendshipSender")
+  friendshipsReceived Friendship[] @relation("FriendshipReceiver")
+  roomMemberships RoomMember[]
+}
+
+model LocationEvent {
+  id         String   @id @default(cuid())
+  visitorId  String
+  visitor    Visitor  @relation(fields: [visitorId], references: [id], onDelete: Cascade)
+  city       String?
+  region     String?
+  country    String?
+  latitude   Float?
+  longitude  Float?
+  accuracy   String   @default("IP-estimated")
+  ipHash     String?
+  createdAt  DateTime @default(now())
+  @@index([visitorId, createdAt])
+}
+
+model Room {
+  id        String    @id @default(cuid())
+  name      String
+  isGlobal  Boolean   @default(false)
+  createdAt DateTime  @default(now())
+  messages  Message[]
+  members   RoomMember[]
+}
+
+model Message {
+  id        String   @id @default(cuid())
+  roomId    String
+  room      Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  body      String
+  createdAt DateTime @default(now())
+  @@index([roomId, createdAt])
+}
+
+
+model Friendship {
+  id          String   @id @default(cuid())
+  senderId    String
+  receiverId  String
+  status      String   @default("ACCEPTED")
+  createdAt   DateTime @default(now())
+  sender      User     @relation("FriendshipSender", fields: [senderId], references: [id], onDelete: Cascade)
+  receiver    User     @relation("FriendshipReceiver", fields: [receiverId], references: [id], onDelete: Cascade)
+  @@unique([senderId, receiverId])
+  @@index([receiverId, status])
+}
+
+model RoomMember {
+  id        String   @id @default(cuid())
+  roomId    String
+  userId    String
+  joinedAt  DateTime @default(now())
+  room      Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@unique([roomId, userId])
+  @@index([userId])
+}
+
+
+========== src\app\chat\page.tsx ==========
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import { io } from "socket.io-client";
+
+type User = { id: string; username: string };
+type Message = {
+  id: string;
+  body: string;
+  createdAt: string;
+  user: User;
+  roomId: string;
+};
+type ChatData = {
+  me: User;
+  globalRoom: { id: string; name: string };
+  messages: Message[];
+  friends: User[];
+  rooms: Array<{ id: string; name: string; otherUser: User | null }>;
+};
+
+export default function ChatPage() {
+  const [data, setData] = useState<ChatData | null>(null);
+  const [active, setActive] = useState("all");
+  const [body, setBody] = useState("");
+  const [friendName, setFriendName] = useState("");
+  const [privateMessages, setPrivateMessages] = useState<Message[]>([]);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const socketRef = useRef<ReturnType<typeof io> | null>(null);
+  const activeRef = useRef(active);
+  const globalRoomRef = useRef<string | null>(null);
+
+  activeRef.current = active;
+  globalRoomRef.current = data?.globalRoom.id ?? null;
+
+  async function load() {
+    const r = await fetch("/api/chat", { cache: "no-store" });
+    const d = await r.json();
+
+    if (!r.ok) {
+      setError(d.error || "Please sign in.");
+    } else {
+      setData(d);
+      setError("");
+    }
+  }
+
+  // Initialize visitor information and load chat history once.
+  useEffect(() => {
+    let live = true;
+
+    async function initializeVisitor() {
+      const locationConsent =
+        window.localStorage.getItem("fgc_location_consent") === "yes";
+
+      try {
+        await fetch("/api/visit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ locationConsent })
+        });
+      } catch {}
+
+      if (live) {
+        try {
+          await load();
+          await fetch("/api/heartbeat", { method: "POST" });
+        } catch {
+          if (live) setError("Could not load chat.");
+        }
+      }
+    }
+
+    void initializeVisitor();
+
+    const heartbeat = window.setInterval(() => {
+      void fetch("/api/heartbeat", { method: "POST" }).catch(() => {});
+    }, 30000);
+
+    return () => {
+      live = false;
+      window.clearInterval(heartbeat);
+    };
+  }, []);
+
+  // Establish one authenticated Socket.IO connection.
+  useEffect(() => {
+    const socket = io({
+      transports: ["websocket", "polling"]
+    });
+
+    socketRef.current = socket;
+
+    socket.on("connect_error", () => {
+      setError("Real-time connection failed. Please refresh the page.");
+    });
+
+    socket.on("chat:new", (message: Message) => {
+      if (!message?.id || !message.roomId) return;
+
+      if (message.roomId === globalRoomRef.current) {
+        setData(current => {
+          if (!current) return current;
+
+          if (current.messages.some(item => item.id === message.id)) {
+            return current;
+          }
+
+          return {
+            ...current,
+            messages: [...current.messages, message]
+          };
+        });
+      }
+
+      if (message.roomId === activeRef.current) {
+        setPrivateMessages(current => {
+          if (current.some(item => item.id === message.id)) {
+            return current;
+          }
+
+          return [...current, message];
+        });
+      }
+    });
+
+    return () => {
+      socket.disconnect();
+      socketRef.current = null;
+    };
+  }, []);
+
+  // Join the selected public or private conversation.
+  useEffect(() => {
+    if (!data || !socketRef.current) return;
+
+    const roomId =
+      active === "all" ? data.globalRoom.id : active;
+
+    socketRef.current.emit(
+      "chat:join",
+      { roomId },
+      (result: { ok: boolean; error?: string }) => {
+        if (!result?.ok) {
+          setError(result?.error || "Could not join conversation.");
+        }
+      }
+    );
+  }, [data, active]);
+
+  // Load private history once when opening a conversation.
+  // New messages arrive through Socket.IO, not polling.
+  useEffect(() => {
+    if (active === "all") {
+      setPrivateMessages([]);
+      return;
+    }
+
+    let live = true;
+    setPrivateMessages([]);
+
+    async function loadPrivateHistory() {
+      try {
+        const r = await fetch(
+          `/api/chat/conversations/${active}`,
+          { cache: "no-store" }
+        );
+
+        if (!r.ok) return;
+
+        const d = await r.json();
+
+        if (live) {
+          setPrivateMessages(current => {
+            const merged = new Map<string, Message>();
+
+            for (const message of d.messages || []) {
+              merged.set(message.id, message);
+            }
+
+            for (const message of current) {
+              merged.set(message.id, message);
+            }
+
+            return Array.from(merged.values()).sort(
+              (a, b) =>
+                new Date(a.createdAt).getTime() -
+                new Date(b.createdAt).getTime()
+            );
+          });
+        }
+      } catch {
+        if (live) setError("Could not load private messages.");
+      }
+    }
+
+    void loadPrivateHistory();
+
+    return () => {
+      live = false;
+    };
+  }, [active]);
+
+  const activeRoom = data?.rooms.find(r => r.id === active);
+
+  function send(e: React.FormEvent) {
+    e.preventDefault();
+
+    const text = body.trim();
+    const socket = socketRef.current;
+
+    if (!text || busy) return;
+
+    if (!socket?.connected) {
+      setError("Real-time connection is not ready. Please try again.");
+      return;
+    }
+
+    setBusy(true);
+    setError("");
+
+    socket.timeout(10000).emit(
+      "chat:send",
+      {
+        body: text,
+        roomId: active === "all" ? data?.globalRoom.id : active
+      },
+      (
+        timeoutError: Error | null,
+        result: { ok: boolean; error?: string }
+      ) => {
+        setBusy(false);
+
+        if (timeoutError) {
+          setError("Message sending timed out. Please try again.");
+          return;
+        }
+
+        if (!result?.ok) {
+          setError(result?.error || "Message could not be sent.");
+          return;
+        }
+
+        setBody("");
+      }
+    );
+  }
+
+  async function addFriend(e: React.FormEvent) {
+    e.preventDefault();
+    setError("");
+    setNotice("");
+
+    try {
+      const r = await fetch("/api/chat/friends", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: friendName })
+      });
+
+      const d = await r.json();
+
+      if (!r.ok) {
+        setError(d.error || "Could not add friend.");
+        return;
+      }
+
+      setFriendName("");
+      setNotice(
+        `${d.friend.username} added. Your private conversation is ready.`
+      );
+
+      await load();
+      setActive(d.roomId);
+    } catch {
+      setError("A network error occurred.");
+    }
+  }
+
+  return (
+    <main className="chatPage chatWorkspace">
+      <header className="chatHeader">
+        <a className="brand" href="/">Private Chat</a>
+        <span className="chatSignedIn">
+          Signed in as {data?.me.username || "..."}
+        </span>
+      </header>
+
+      {error && (
+        <div className="notice" role="alert">
+          {error} <a href="/">Return to sign in</a>
+        </div>
+      )}
+
+      {notice && <div className="successMessage">{notice}</div>}
+
+      {data && (
+        <div className="messengerLayout">
+          <aside className="conversationSidebar">
+            <h2>Conversations</h2>
+
+            <button
+              className={`conversationItem ${active === "all" ? "selected" : ""}`}
+              onClick={() => setActive("all")}
+            >
+              <span className="conversationAvatar">◉</span>
+              <span>
+                <b>Everyone</b>
+                <small>Chat with all users</small>
+              </span>
+            </button>
+
+            <div className="sidebarLabel">FRIENDS</div>
+
+            {data.friends.map(friend => {
+              const room = data.rooms.find(
+                r => r.otherUser?.id === friend.id
+              );
+
+              return (
+                <button
+                  key={friend.id}
+                  className={`conversationItem ${room?.id === active ? "selected" : ""}`}
+                  onClick={() => room && setActive(room.id)}
+                >
+                  <span className="conversationAvatar">
+                    {friend.username.slice(0, 1).toUpperCase()}
+                  </span>
+                  <span>
+                    <b>{friend.username}</b>
+                    <small>Private conversation</small>
+                  </span>
+                </button>
+              );
+            })}
+
+            <form className="addFriendForm" onSubmit={addFriend}>
+              <label htmlFor="friendName">Add a friend</label>
+              <input
+                id="friendName"
+                value={friendName}
+                onChange={e => setFriendName(e.target.value)}
+                placeholder="Enter username"
+                required
+              />
+              <button className="primary">Add friend</button>
+            </form>
+          </aside>
+
+          <section className="conversationPanel">
+            <div className="conversationTitle">
+              <div>
+                <div className="eyebrow">
+                  {active === "all" ? "PUBLIC ROOM" : "PRIVATE CHAT"}
+                </div>
+                <h1>
+                  {active === "all"
+                    ? "Everyone"
+                    : activeRoom?.otherUser?.username || "Conversation"}
+                </h1>
+              </div>
+              <span>{active === "all" ? "All members" : "Friends"}</span>
+            </div>
+
+            <section className="chatBox" aria-label="Conversation">
+              {active === "all" && data.messages.length === 0 && (
+                <p className="emptyChat">
+                  No messages yet. Start the conversation.
+                </p>
+              )}
+
+              {(active === "all" ? data.messages : privateMessages).map(m => (
+                <article className="message" key={m.id}>
+                  <b>{m.user.username}</b>
+                  <p>{m.body}</p>
+                  <small>{new Date(m.createdAt).toLocaleString()}</small>
+                </article>
+              ))}
+
+              {active !== "all" && privateMessages.length === 0 && (
+                <p className="emptyChat">
+                  This is the start of your private conversation.
+                </p>
+              )}
+            </section>
+
+            <form className="sendForm" onSubmit={send}>
+              <input
+                aria-label="Message"
+                value={body}
+                onChange={e => setBody(e.target.value)}
+                placeholder="Write a message..."
+                maxLength={2000}
+              />
+              <button className="primary" disabled={busy || !body.trim()}>
+                {busy ? "Sending..." : "Send"}
+              </button>
+            </form>
+          </section>
+        </div>
+      )}
+    </main>
+  );
+}
+
+========== src\app\api\chat\route.ts ==========
+import { NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
+import { getSession } from "@/lib/session";
+
+async function globalRoom() {
+  let room = await prisma.room.findFirst({
+    where: { isGlobal: true },
+    include: { members: true }
+  });
+
+  if (!room) {
+    const legacy = await prisma.room.findFirst({
+      orderBy: { createdAt: "asc" }
+    });
+
+    room = legacy
+      ? await prisma.room.update({
+          where: { id: legacy.id },
+          data: { isGlobal: true, name: "Everyone" },
+          include: { members: true }
+        })
+      : await prisma.room.create({
+          data: { name: "Everyone", isGlobal: true },
+          include: { members: true }
+        });
+  }
+
+  return room;
+}
+
+export async function GET() {
+  const session = await getSession();
+
+  if (!session?.userId) {
+    return NextResponse.json(
+      { error: "Please sign in to continue." },
+      { status: 401 }
+    );
+  }
+
+  const [me, global, friendships, memberships] = await Promise.all([
+    prisma.user.findUnique({
+      where: { id: session.userId },
+      select: { id: true, username: true }
+    }),
+
+    globalRoom(),
+
+    prisma.friendship.findMany({
+      where: {
+        OR: [
+          { senderId: session.userId },
+          { receiverId: session.userId }
+        ],
+        status: "ACCEPTED"
+      },
+      include: {
+        sender: { select: { id: true, username: true } },
+        receiver: { select: { id: true, username: true } }
+      }
+    }),
+
+    prisma.roomMember.findMany({
+      where: { userId: session.userId },
+      include: {
+        room: {
+          include: {
+            members: {
+              include: {
+                user: {
+                  select: { id: true, username: true }
+                }
+              }
+            },
+            messages: {
+              orderBy: { createdAt: "desc" },
+              take: 1
+            }
+          }
+        }
+      }
+    })
+  ]);
+
+  const friends = friendships.map(f =>
+    f.senderId === session.userId ? f.receiver : f.sender
+  );
+
+  const latestMessages = await prisma.message.findMany({
+    where: { roomId: global.id },
+    include: {
+      user: {
+        select: { id: true, username: true }
+      }
+    },
+    orderBy: { createdAt: "desc" },
+    take: 200
+  });
+
+  // Display the latest 200 messages in chronological order.
+  const messages = latestMessages.reverse();
+
+  // Last messages are retrieved together with each room.
+  // This removes the previous N+1 database query pattern.
+  const rooms = memberships
+    .map(m => m.room)
+    .filter(room => !room.isGlobal)
+    .map(room => {
+      const { messages: latest, ...roomData } = room;
+
+      return {
+        ...roomData,
+        otherUser:
+          room.members.find(member => member.userId !== session.userId)?.user || null,
+        lastMessage: latest[0] || null
+      };
+    });
+
+  return NextResponse.json({
+    me,
+    globalRoom: global,
+    messages,
+    friends,
+    rooms
+  });
+}
+
+export async function POST(req: Request) {
+  const session = await getSession();
+
+  if (!session?.userId) {
+    return NextResponse.json(
+      { error: "Please sign in to continue." },
+      { status: 401 }
+    );
+  }
+
+  const { body, roomId } = await req.json();
+
+  if (
+    typeof body !== "string" ||
+    !body.trim() ||
+    body.length > 2000
+  ) {
+    return NextResponse.json(
+      { error: "Please enter a message (up to 2,000 characters)." },
+      { status: 400 }
+    );
+  }
+
+  const room = roomId
+    ? await prisma.room.findUnique({
+        where: { id: roomId },
+        include: { members: true }
+      })
+    : await globalRoom();
+
+  if (!room) {
+    return NextResponse.json(
+      { error: "Conversation not found." },
+      { status: 404 }
+    );
+  }
+
+  if (
+    !room.isGlobal &&
+    !room.members.some(member => member.userId === session.userId)
+  ) {
+    return NextResponse.json(
+      { error: "You are not a member of this conversation." },
+      { status: 403 }
+    );
+  }
+
+  const message = await prisma.message.create({
+    data: {
+      body: body.trim(),
+      roomId: room.id,
+      userId: session.userId
+    },
+    include: {
+      user: {
+        select: { id: true, username: true }
+      }
+    }
+  });
+
+  return NextResponse.json(message);
+}
+
+========== src\app\api\chat\conversations\[roomId]\route.ts ==========
+import { NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
+import { getSession } from "@/lib/session";
+export async function GET(_req:Request,{params}:{params:Promise<{roomId:string}>}) {
+ const session=await getSession(); if(!session?.userId)return NextResponse.json({error:"Please sign in."},{status:401});
+ const {roomId}=await params; const member=await prisma.roomMember.findUnique({where:{roomId_userId:{roomId,userId:session.userId}}}); if(!member)return NextResponse.json({error:"Conversation not found."},{status:404});
+ const messages=await prisma.message.findMany({where:{roomId},include:{user:{select:{id:true,username:true}}},orderBy:{createdAt:"asc"},take:200}); return NextResponse.json({messages});
+}
+
+
+========== src\app\api\visit\route.ts ==========
+import { NextResponse } from "next/server";
+import { cookies } from "next/headers";
+import { randomUUID } from "node:crypto";
+import { prisma } from "@/lib/prisma";
+import { getApproximateGeo } from "@/lib/geo";
+
+export async function POST(req: Request) {
+  const body = await req.json().catch(() => ({}));
+  const locationConsent = body?.locationConsent === true;
+  const jar = await cookies();
+  let sessionKey = jar.get("fgc_visitor")?.value;
+  if (!sessionKey) sessionKey = randomUUID();
+
+  let visitor = await prisma.visitor.findUnique({ where: { sessionKey } });
+  if (!visitor) {
+    const count = await prisma.visitor.count();
+    const displayName = `Visitor${String(count + 1).padStart(3, "0")}`;
+    visitor = await prisma.visitor.create({ data: { sessionKey, displayName } });
+  }
+
+  let locationRecorded = false;
+
+  if (locationConsent) {
+    // Avoid duplicate location records when the same visitor moves between pages.
+    const recentLocation = await prisma.locationEvent.findFirst({
+      where: {
+        visitorId: visitor.id,
+        createdAt: { gte: new Date(Date.now() - 10 * 60 * 1000) }
+      },
+      select: { id: true }
+    });
+
+    // Collect location only with explicit consent and when no recent record exists.
+    if (!recentLocation) {
+      const geo = await getApproximateGeo();
+
+      if (typeof geo.latitude === "number" && typeof geo.longitude === "number") {
+        await prisma.locationEvent.create({
+          data: { visitorId: visitor.id, ...geo }
+        });
+        locationRecorded = true;
+      }
+    }
+  }
+  await prisma.visitor.update({ where: { id: visitor.id }, data: { online: true, lastSeen: new Date() } });
+  jar.set("fgc_visitor", sessionKey, { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/", maxAge: 60 * 60 * 24 * 365 });
+  return NextResponse.json({ ok: true, name: visitor.displayName, locationRecorded });
+}
+
+
+========== src\app\api\admin\route.ts ==========
+export const dynamic = "force-dynamic";
+import { NextResponse } from "next/server";
+import { SignJWT,jwtVerify } from "jose";
+import bcrypt from "bcryptjs";
+import { cookies } from "next/headers";
+import { prisma } from "@/lib/prisma";
+
+const COOKIE="fgc_admin";
+function secret(){const s=process.env.SESSION_SECRET;if(!s||s.length<32)throw new Error("SESSION_SECRET must contain at least 32 characters.");return new TextEncoder().encode(s);}
+async function isAdmin(){const token=(await cookies()).get(COOKIE)?.value;if(!token)return false;try{const {payload}=await jwtVerify(token,secret());return payload.role==="admin";}catch{return false;}}
+async function dashboard(){
+ const [visitors,users,rooms,locations]=await Promise.all([
+  prisma.visitor.findMany({orderBy:{lastSeen:"desc"},include:{locations:{orderBy:{createdAt:"desc"},take:50}}}),
+  prisma.user.findMany({select:{id:true,username:true,createdAt:true},orderBy:{createdAt:"desc"}}),
+  prisma.room.findMany({include:{_count:{select:{messages:true}}},orderBy:{createdAt:"desc"}}),
+  prisma.locationEvent.findMany({include:{visitor:{select:{displayName:true}}},orderBy:{createdAt:"desc"},take:1000})
+ ]);
+ const now=Date.now();return {visitors:visitors.map(v=>({...v,online:v.online&&now-v.lastSeen.getTime()<90000})),users,rooms,locations};
+}
+export async function POST(req:Request){
+ const {password}=await req.json();const hash=process.env.ADMIN_PASSWORD_HASH;
+ if(!hash)return NextResponse.json({error:"Administrator password is not configured."},{status:503});
+ if(typeof password!=="string"||!(await bcrypt.compare(password,hash)))return NextResponse.json({error:"The administrator password is incorrect."},{status:401});
+ const token=await new SignJWT({role:"admin"}).setProtectedHeader({alg:"HS256"}).setIssuedAt().setExpirationTime("2h").sign(secret());
+ const response=NextResponse.json(await dashboard(), { headers: { "Cache-Control": "no-store, max-age=0" } });
+ response.cookies.set(COOKIE,token,{httpOnly:true,secure:process.env.NODE_ENV==="production",sameSite:"strict",path:"/",maxAge:7200});
+ return response;
+}
+export async function GET(){if(!(await isAdmin()))return NextResponse.json({error:"Administrator sign-in required."},{status:401});return NextResponse.json(await dashboard(), { headers: { "Cache-Control": "no-store, max-age=0" } });}
+
+
+========== src\app\AdminFelix\page.tsx ==========
+"use client";
+import { useEffect, useState } from "react";
+import AdminLocationMap from "./AdminLocationMap";
+
+export default function AdminFelixPage(){
+ const [password,setPassword]=useState("");const [data,setData]=useState<any>(null);const [error,setError]=useState("");const [busy,setBusy]=useState(false);
+ async function signIn(e:React.FormEvent){e.preventDefault();setBusy(true);setError("");try{const r=await fetch("/api/admin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password})});const d=await r.json();if(!r.ok){setError(d.error||"Administrator sign-in failed.");return;}setData(d);}catch{setError("A network error occurred.");}finally{setBusy(false);}}
+ async function refresh(){const r=await fetch("/api/admin",{cache:"no-store"});if(r.ok)setData(await r.json());else{setData(null);setError("Your administrator session expired. Sign in again.");}}
+ useEffect(()=>{if(!data)return;const timer=window.setInterval(()=>void refresh(),15000);return()=>window.clearInterval(timer);},[Boolean(data)]);
+ async function remove(kind:string,id:string){if(!window.confirm("Delete this record? This action cannot be undone."))return;const r=await fetch(`/api/admin/${kind}`,{method:"DELETE",headers:{"Content-Type":"application/json"},body:JSON.stringify({id})});if(!r.ok){setError("The record could not be deleted.");return;}await refresh();}
+ return <main className="adminPage"><header className="adminHeader"><div><div className="eyebrow">RESTRICTED AREA</div><h1>Administrator Console</h1></div><a href="/">Public site</a></header>
+ {!data?<form className="adminLogin" onSubmit={signIn}><h2>Administrator sign in</h2><label htmlFor="adminPassword">Administrator password</label><input id="adminPassword" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} required/><button className="primary" disabled={busy}>{busy?"Checking…":"Sign in"}</button>{error&&<p className="error" role="alert">{error}</p>}</form>:
+ <>
+ <div className="adminToolbar"><p>Visitor, account, conversation and location records.</p><button className="secondaryButton" onClick={refresh}>Refresh data</button></div>{error&&<p className="error">{error}</p>}
+ <section className="adminStats"><div><strong>{data.visitors.length}</strong><span>Visitors</span></div><div><strong>{data.visitors.filter((v:any)=>v.online).length}</strong><span>Online now</span></div><div><strong>{data.users.length}</strong><span>Accounts</span></div><div><strong>{data.rooms.length}</strong><span>Conversations</span></div><div><strong>{data.locations.length}</strong><span>Location records</span></div></section>
+ <AdminLocationMap visitors={data.visitors} />
+ <section className="adminSection"><h2>Visitors and latest estimated location</h2><p className="adminHelp">IP-derived locations are approximate. They are not GPS positions and cannot reliably identify a street or building.</p><div className="tableWrap"><table><thead><tr><th>Display name</th><th>Status</th><th>Estimated location</th><th>Last seen</th><th>Action</th></tr></thead><tbody>{data.visitors.map((v:any)=><tr key={v.id}><td>{v.displayName}</td><td>{v.online?"Online":"Offline"}</td><td>{[v.locations?.[0]?.city,v.locations?.[0]?.region,v.locations?.[0]?.country].filter(Boolean).join(", ")||"Unavailable"}</td><td>{new Date(v.lastSeen).toLocaleString()}</td><td><button className="dangerButton" onClick={()=>remove("visitors",v.id)}>Delete</button></td></tr>)}</tbody></table></div></section>
+ <section className="adminSection"><h2>Stored location history</h2><div className="tableWrap"><table><thead><tr><th>Visitor</th><th>Estimated location</th><th>Coordinates</th><th>Method</th><th>Recorded at</th></tr></thead><tbody>{data.locations.map((l:any)=><tr key={l.id}><td>{l.visitor?.displayName||"Unknown"}</td><td>{[l.city,l.region,l.country].filter(Boolean).join(", ")||"Unavailable"}</td><td>{typeof l.latitude==="number"&&typeof l.longitude==="number"?`${l.latitude.toFixed(3)}, ${l.longitude.toFixed(3)}`:"Unavailable"}</td><td>{l.accuracy}</td><td>{new Date(l.createdAt).toLocaleString()}</td></tr>)}</tbody></table></div></section>
+ <section className="adminSection"><h2>Registered accounts</h2><div className="tableWrap"><table><thead><tr><th>Username</th><th>Created</th><th>Action</th></tr></thead><tbody>{data.users.map((u:any)=><tr key={u.id}><td>{u.username}</td><td>{new Date(u.createdAt).toLocaleString()}</td><td><button className="dangerButton" onClick={()=>remove("users",u.id)}>Delete</button></td></tr>)}</tbody></table></div></section>
+ <section className="adminSection"><h2>Conversations</h2><div className="tableWrap"><table><thead><tr><th>Name</th><th>Messages</th><th>Created</th><th>Action</th></tr></thead><tbody>{data.rooms.map((r:any)=><tr key={r.id}><td>{r.name}</td><td>{r._count.messages}</td><td>{new Date(r.createdAt).toLocaleString()}</td><td><button className="dangerButton" onClick={()=>remove("rooms",r.id)}>Delete</button></td></tr>)}</tbody></table></div></section>
+ </>}
+ </main>;
+}
+
+
+========== src\app\AdminFelix\AdminLocationMap.tsx ==========
+
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import maplibregl from "maplibre-gl";
+
+type Location = {
+  latitude: number | null;
+  longitude: number | null;
+  city?: string | null;
+  region?: string | null;
+  country?: string | null;
+  accuracy?: string | null;
+  createdAt?: string;
+};
+
+type VisitorPoint = {
+  id: string;
+  displayName: string;
+  online: boolean;
+  lastSeen?: string;
+  locations?: Location[];
+};
+
+export default function AdminLocationMap({
+  visitors,
+}: {
+  visitors: VisitorPoint[];
+}) {
+  const container = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<maplibregl.Map | null>(null);
+  const markersRef = useRef<Map<string, maplibregl.Marker>>(new Map());
+  const visitorsRef = useRef(visitors);
+  visitorsRef.current = visitors;
+
+  const [selected, setSelected] = useState<VisitorPoint | null>(null);
+  const [mapReady, setMapReady] = useState(false);
+
+  function latestLocation(visitor: VisitorPoint) {
+    return visitor.locations?.find(
+      (loc) =>
+        typeof loc.latitude === "number" &&
+        typeof loc.longitude === "number" &&
+        Number.isFinite(loc.latitude) &&
+        Number.isFinite(loc.longitude) &&
+        loc.latitude >= -90 &&
+        loc.latitude <= 90 &&
+        loc.longitude >= -180 &&
+        loc.longitude <= 180
+    );
+  }
+
+  useEffect(() => {
+    if (!container.current || mapRef.current) return;
+
+    const map = new maplibregl.Map({
+      container: container.current,
+      style: "https://tiles.openfreemap.org/styles/liberty",
+      center: [-98.5, 39.8],
+      zoom: 2.4,
+      renderWorldCopies: false,
+      minZoom: 1.5,
+      maxZoom: 19,
+      attributionControl: {},
+    });
+
+    mapRef.current = map;
+
+    map.addControl(
+      new maplibregl.NavigationControl({
+        visualizePitch: true,
+      }),
+      "top-right"
+    );
+
+    map.on("load", () => {
+      map.setProjection({ type: "globe" });
+      map.setRenderWorldCopies(false);
+      setMapReady(true);
+    });
+
+    return () => {
+      markersRef.current.forEach((marker) => marker.remove());
+      markersRef.current.clear();
+      map.remove();
+      mapRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+
+    const activeIds = new Set<string>();
+
+    visitors.forEach((visitor) => {
+      const loc = latestLocation(visitor);
+      if (!loc) return;
+
+      activeIds.add(visitor.id);
+
+      let marker = markersRef.current.get(visitor.id);
+
+      if (!marker) {
+        const element = document.createElement("button");
+        element.type = "button";
+        element.title = visitor.displayName;
+        element.style.width = "22px";
+        element.style.height = "22px";
+        element.style.borderRadius = "50% 50% 50% 0";
+        element.style.transform = "rotate(-45deg)";
+        element.style.border = "3px solid white";
+        element.style.boxShadow = "0 2px 12px #0009";
+        element.style.cursor = "pointer";
+
+        marker = new maplibregl.Marker({
+          element,
+          anchor: "bottom",
+        })
+          .setLngLat([loc.longitude!, loc.latitude!])
+          .addTo(map);
+
+        element.addEventListener("click", (event) => {
+          event.stopPropagation();
+
+          const currentVisitor = visitorsRef.current.find(
+            (item) => item.id === visitor.id
+          );
+
+          if (currentVisitor) {
+            setSelected(currentVisitor);
+          }
+        });
+
+        markersRef.current.set(visitor.id, marker);
+      }
+
+      marker.setLngLat([loc.longitude!, loc.latitude!]);
+
+      const element = marker.getElement();
+      element.style.backgroundColor = visitor.online
+        ? "#16c784"
+        : "#8793a8";
+
+      element.title = `${visitor.displayName} - ${
+        visitor.online ? "Online" : "Offline"
+      }`;
+    });
+
+    markersRef.current.forEach((marker, id) => {
+      if (!activeIds.has(id)) {
+        marker.remove();
+        markersRef.current.delete(id);
+      }
+    });
+
+    setSelected((current) => {
+      if (!current) return null;
+      return visitors.find((item) => item.id === current.id) || null;
+    });
+  }, [visitors, mapReady]);
+
+  function focusVisitor(visitor: VisitorPoint) {
+    const loc = latestLocation(visitor);
+    const map = mapRef.current;
+    if (!loc || !map) return;
+
+    setSelected(visitor);
+    map.flyTo({
+      center: [loc.longitude!, loc.latitude!],
+      zoom: Math.max(map.getZoom(), 8),
+      speed: 1.2,
+      essential: true,
+    });
+  }
+
+  return (
+    <section className="mapBlock">
+      <div className="mapCaption">
+        <b>Visitor Globe</b>
+        <span>
+          Drag to rotate · Scroll to zoom · Green: Online · Gray: Offline
+        </span>
+      </div>
+
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "minmax(0, 1fr) 300px",
+          gap: "16px",
+          alignItems: "stretch",
+        }}
+      >
+        <div
+          ref={container}
+          className="adminMap"
+          style={{
+            minHeight: "520px",
+            width: "100%",
+            overflow: "hidden",
+            borderRadius: "14px",
+          }}
+        />
+
+        <aside
+          style={{
+            background: "#101a2a",
+            color: "#fff",
+            border: "1px solid #26364b",
+            borderRadius: "14px",
+            padding: "18px",
+            minHeight: "300px",
+            maxHeight: "520px",
+            overflowY: "auto",
+          }}
+        >
+          {selected ? (
+            <>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                }}
+              >
+                <h3 style={{ margin: 0 }}>Visitor Details</h3>
+                <button
+                  onClick={() => setSelected(null)}
+                  style={{
+                    background: "transparent",
+                    color: "#fff",
+                    border: 0,
+                    cursor: "pointer",
+                    fontSize: "20px",
+                  }}
+                  aria-label="Close details"
+                >
+                  ×
+                </button>
+              </div>
+
+              <h2 style={{ marginBottom: "8px" }}>
+                {selected.displayName}
+              </h2>
+
+              <p>
+                Status:{" "}
+                <strong
+                  style={{
+                    color: selected.online ? "#16c784" : "#aab4c3",
+                  }}
+                >
+                  {selected.online ? "Online" : "Offline"}
+                </strong>
+              </p>
+
+              <p>
+                Last seen:{" "}
+                {selected.lastSeen
+                  ? new Date(selected.lastSeen).toLocaleString()
+                  : "Unavailable"}
+              </p>
+
+              <hr style={{ borderColor: "#34445a" }} />
+
+              <h4>Location History</h4>
+
+              {selected.locations?.length ? (
+                selected.locations.map((loc, index) => (
+                  <div
+                    key={`${selected.id}-${index}`}
+                    style={{
+                      padding: "10px 0",
+                      borderBottom: "1px solid #34445a",
+                      fontSize: "13px",
+                    }}
+                  >
+                    <strong>
+                      {[loc.city, loc.region, loc.country]
+                        .filter(Boolean)
+                        .join(", ") || "Unknown location"}
+                    </strong>
+
+                    <p style={{ margin: "5px 0", color: "#aab4c3" }}>
+                      Coordinates:{" "}
+                      {typeof loc.latitude === "number" &&
+                      typeof loc.longitude === "number"
+                        ? `${loc.latitude.toFixed(4)}, ${loc.longitude.toFixed(4)}`
+                        : "Unavailable"}
+                    </p>
+
+                    <p style={{ margin: 0, color: "#aab4c3" }}>
+                      {loc.createdAt
+                        ? new Date(loc.createdAt).toLocaleString()
+                        : "Date unavailable"}
+                    </p>
+                  </div>
+                ))
+              ) : (
+                <p>No location history available.</p>
+              )}
+
+              <p
+                style={{
+                  color: "#aab4c3",
+                  fontSize: "12px",
+                  marginTop: "14px",
+                }}
+              >
+                Locations are approximate IP-based estimates, not GPS
+                positions.
+              </p>
+            </>
+          ) : (
+            <>
+              <h3>Visitor Details</h3>
+              <p style={{ color: "#aab4c3" }}>
+                Select a location pin on the map or a visitor below.
+              </p>
+            </>
+          )}
+        </aside>
+      </div>
+
+      <div
+        style={{
+          marginTop: "16px",
+          background: "#101a2a",
+          border: "1px solid #26364b",
+          borderRadius: "14px",
+          padding: "16px",
+        }}
+      >
+        <h3 style={{ color: "#fff", marginTop: 0 }}>
+          Visitors ({visitors.length})
+        </h3>
+
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fill, minmax(160px, 1fr))",
+            gap: "8px",
+          }}
+        >
+          {visitors.map((visitor) => {
+            const loc = latestLocation(visitor);
+
+            return (
+              <button
+                key={visitor.id}
+                onClick={() => focusVisitor(visitor)}
+                disabled={!loc}
+                style={{
+                  textAlign: "left",
+                  padding: "10px",
+                  borderRadius: "9px",
+                  border: "1px solid #34445a",
+                  background: "#172438",
+                  color: "#fff",
+                  cursor: loc ? "pointer" : "not-allowed",
+                  opacity: loc ? 1 : 0.55,
+                }}
+              >
+                <span
+                  style={{
+                    display: "inline-block",
+                    width: "9px",
+                    height: "9px",
+                    borderRadius: "50%",
+                    marginRight: "7px",
+                    background: visitor.online ? "#16c784" : "#8793a8",
+                  }}
+                />
+                {visitor.displayName}
+                <small
+                  style={{
+                    display: "block",
+                    color: "#aab4c3",
+                    marginTop: "5px",
+                  }}
+                >
+                  {loc
+                    ? [loc.city, loc.country].filter(Boolean).join(", ")
+                    : "Location unavailable"}
+                </small>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+
+========== src\app\globals.css ==========
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap');
+:root{--bg:#080d18;--panel:#111a2b;--line:#26344b;--muted:#91a0b8;--text:#eef4ff;--mint:#57e6b1}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% -20%,#1c3151 0%,var(--bg) 55%);color:var(--text);font-family:'DM Sans',Arial,sans-serif}button,input{font:inherit}a{color:#a9c3ff;text-decoration:none}.brand{font-weight:800;font-size:19px;color:#f4f7ff}.eyebrow{font-size:10px;letter-spacing:2px;color:var(--mint);font-weight:700}.primary{background:linear-gradient(90deg,#527fe4,#6c9aff);border:0;border-radius:9px;color:white;padding:12px 16px;font-weight:700;cursor:pointer}.primary:disabled{opacity:.55;cursor:wait}.error{color:#ff9292;font-size:12px}.notice{margin:18px 0;padding:13px 16px;border:1px solid #64552b;background:#2a2518;border-radius:12px;color:#e8d9ad;font-size:12px;line-height:1.7}.publicShell{max-width:1180px;min-height:100vh;margin:auto;padding:28px 34px;display:flex;flex-direction:column}.publicHeader,.chatHeader,.adminHeader{display:flex;align-items:center;justify-content:space-between;padding:8px 0 22px;border-bottom:1px solid var(--line)}.headerNote{font-size:12px;color:var(--muted)}.welcome{flex:1;display:grid;grid-template-columns:1fr minmax(320px,430px);gap:60px;align-items:center;padding:65px 0}.welcomeCopy h1{font-size:clamp(42px,6vw,68px);line-height:1.08;letter-spacing:-3px;margin:16px 0}.welcomeCopy h1 span{color:var(--mint)}.welcomeCopy p{color:var(--muted);font-size:15px;line-height:1.8;max-width:380px}.authCard{padding:28px;display:grid;gap:12px;background:linear-gradient(145deg,#111b2d,#0c1422);border:1px solid var(--line);border-radius:18px}.authCard label,.adminLogin label{font-size:12px;color:#c4d0e2;font-weight:600}.authCard input,.adminLogin input,.sendForm input{width:100%;background:#091221;border:1px solid #2a3b55;color:#fff;padding:12px;border-radius:9px;outline:none}.switch{display:flex;background:#0a1220;padding:4px;border-radius:9px}.switch button{width:50%;border:0;background:transparent;color:var(--muted);padding:9px;border-radius:7px;cursor:pointer}.switch button.active{background:#263b5b;color:#fff}.formHint{font-size:11px;color:var(--muted);line-height:1.6}.successMessage{color:#6ce6b7;font-size:12px;background:#102b27;border:1px solid #20574a;padding:10px;border-radius:8px}.publicFooter{border-top:1px solid var(--line);padding-top:18px;color:#71819a;font-size:11px}.chatPage{max-width:850px;min-height:100vh;margin:30px auto;padding:0 20px}.chatHeader{margin-bottom:22px}.chatPage h1{font-size:30px;letter-spacing:-1px}.chatBox{height:65vh;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:18px}.message{padding:10px 0;border-bottom:1px solid var(--line)}.message b{font-size:12px;color:var(--mint)}.message p{margin:6px 0;font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}.message small{color:var(--muted);font-size:10px}.emptyChat{color:var(--muted);font-size:13px;text-align:center;padding:40px}.sendForm{display:flex;gap:8px;margin-top:12px}.sendForm input{flex:1}.adminPage{max-width:1280px;margin:0 auto;padding:30px 28px 70px}.adminHeader h1{font-size:25px;margin:6px 0}.adminLogin{margin:65px auto;max-width:400px;display:grid;gap:12px;background:var(--panel);padding:24px;border:1px solid var(--line);border-radius:15px}.adminLogin h2{margin:0 0 8px}.adminToolbar{display:flex;justify-content:space-between;align-items:center;margin:20px 0;color:var(--muted);font-size:13px}.secondaryButton{background:#1b2a42;color:#e8efff;border:1px solid #344967;padding:9px 13px;border-radius:8px;cursor:pointer}.adminStats{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin:20px 0 28px}.adminStats>div{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:5px}.adminStats strong{font-size:25px}.adminStats span{font-size:11px;color:var(--muted)}.adminSection{margin:25px 0}.adminSection h2{font-size:17px;margin:0 0 12px}.adminHelp{font-size:12px;color:var(--muted)}.tableWrap{overflow:auto;border:1px solid var(--line);border-radius:12px;background:var(--panel)}table{border-collapse:collapse;width:100%;min-width:700px;text-align:left;font-size:12px}th,td{padding:12px 14px;border-bottom:1px solid var(--line);white-space:nowrap}th{color:#aebbd0;background:#142035;font-weight:600}td{color:#dbe4f2}.dangerButton{background:#3a2028;color:#ffb5bf;border:1px solid #67313e;padding:6px 9px;border-radius:7px;font-size:11px;cursor:pointer}@media(max-width:760px){.publicShell{padding:18px}.welcome{grid-template-columns:1fr;gap:25px;padding:45px 0}.welcomeCopy h1{font-size:46px}.adminPage{padding:20px 14px}.adminStats{grid-template-columns:repeat(2,1fr)}.adminToolbar{align-items:flex-start;gap:12px}.headerNote{display:none}.chatPage{margin:18px auto}}
+
+.mapBlock{margin:22px 0 28px;background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.mapCaption{display:flex;justify-content:space-between;gap:18px;padding:14px 16px;border-bottom:1px solid var(--line);font-size:12px}
+.mapCaption span{color:var(--muted);text-align:right}
+.adminMap{height:470px;width:100%}
+.maplibregl-popup-content{color:#172033;font:12px Arial,sans-serif;border-radius:8px}
+@media(max-width:760px){.mapCaption{flex-direction:column}.mapCaption span{text-align:left}.adminMap{height:360px}}
+
+/* Messenger layout */
+.chatWorkspace{max-width:1240px}.chatSignedIn{font-size:12px;color:var(--muted)}.messengerLayout{display:grid;grid-template-columns:270px minmax(0,1fr);gap:18px;min-height:72vh}.conversationSidebar,.conversationPanel{background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:16px;min-width:0}.conversationSidebar h2{font-size:16px;margin:2px 0 14px}.conversationItem{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:10px;border:1px solid transparent;border-radius:10px;background:transparent;color:var(--text);cursor:pointer}.conversationItem.selected{background:#1b2d49;border-color:#355078}.conversationItem>span:last-child{display:grid;gap:3px}.conversationItem b{font-size:12px}.conversationItem small{font-size:10px;color:var(--muted)}.conversationAvatar{width:34px;height:34px;display:grid;place-items:center;border-radius:50%;background:#263c5c;color:#8fe8ca;font-weight:700}.sidebarLabel{margin:20px 8px 8px;color:var(--muted);font-size:9px;letter-spacing:1.5px;font-weight:700}.addFriendForm{display:grid;gap:8px;margin:22px 4px 4px;padding-top:15px;border-top:1px solid var(--line)}.addFriendForm label{font-size:11px;color:#c4d0e2;font-weight:700}.addFriendForm input{width:100%;background:#091221;border:1px solid #2a3b55;color:#fff;padding:10px;border-radius:8px}.addFriendForm .primary{padding:10px}.conversationPanel{display:flex;flex-direction:column}.conversationTitle{display:flex;align-items:center;justify-content:space-between;padding:2px 2px 14px}.conversationTitle h1{font-size:22px;margin:5px 0}.conversationTitle>span{font-size:10px;color:var(--muted)}.conversationPanel .chatBox{height:auto;min-height:55vh;flex:1}.conversationPanel .sendForm{margin-top:12px}
+@media(max-width:760px){.messengerLayout{grid-template-columns:1fr}.conversationSidebar{order:1}.conversationPanel{order:2}.conversationSidebar{max-height:310px;overflow:auto}.conversationPanel .chatBox{min-height:45vh}.chatWorkspace{padding:0 12px}.chatSignedIn{max-width:120px;text-align:right}}
+
+.locationConsent{display:flex;align-items:flex-start;gap:8px;color:var(--muted);font-size:10px;line-height:1.55}.locationConsent input{width:auto;margin:2px 0 0;accent-color:#57e6b1;flex:0 0 auto}

@@ -10,12 +10,12 @@ function secret(){const s=process.env.SESSION_SECRET;if(!s||s.length<32)throw ne
 async function isAdmin(){const token=(await cookies()).get(COOKIE)?.value;if(!token)return false;try{const {payload}=await jwtVerify(token,secret());return payload.role==="admin";}catch{return false;}}
 async function dashboard(){
  const [visitors,users,rooms,locations]=await Promise.all([
-  prisma.visitor.findMany({orderBy:{lastSeen:"desc"},include:{locations:{orderBy:{createdAt:"desc"},take:1}}}),
+  prisma.visitor.findMany({orderBy:{lastSeen:"desc"},include:{user:{select:{id:true,username:true}},locations:{orderBy:{createdAt:"desc"},take:50}}}),
   prisma.user.findMany({select:{id:true,username:true,createdAt:true},orderBy:{createdAt:"desc"}}),
   prisma.room.findMany({include:{_count:{select:{messages:true}}},orderBy:{createdAt:"desc"}}),
-  prisma.locationEvent.findMany({include:{visitor:{select:{displayName:true}}},orderBy:{createdAt:"desc"},take:1000})
+  prisma.locationEvent.findMany({include:{visitor:{select:{displayName:true,user:{select:{id:true,username:true}}}}},orderBy:{createdAt:"desc"},take:1000})
  ]);
- const now=Date.now();return {visitors:visitors.map(v=>({...v,online:now-v.lastSeen.getTime()<90000})),users,rooms,locations};
+ const now=Date.now();return {visitors:visitors.map(v=>({...v,online:v.online&&now-v.lastSeen.getTime()<90000})),users,rooms,locations};
 }
 export async function POST(req:Request){
  const {password}=await req.json();const hash=process.env.ADMIN_PASSWORD_HASH;

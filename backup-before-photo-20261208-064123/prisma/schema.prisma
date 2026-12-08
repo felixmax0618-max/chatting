@@ -1,0 +1,88 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Visitor {
+  id          String   @id @default(cuid())
+  displayName String   @unique
+  sessionKey  String   @unique
+  firstSeen   DateTime @default(now())
+  lastSeen    DateTime @default(now())
+  online      Boolean  @default(true)
+  locations   LocationEvent[]
+}
+
+model User {
+  id           String   @id @default(cuid())
+  username     String   @unique
+  passwordHash String
+  createdAt    DateTime @default(now())
+  messages     Message[]
+  friendshipsSent Friendship[] @relation("FriendshipSender")
+  friendshipsReceived Friendship[] @relation("FriendshipReceiver")
+  roomMemberships RoomMember[]
+}
+
+model LocationEvent {
+  id         String   @id @default(cuid())
+  visitorId  String
+  visitor    Visitor  @relation(fields: [visitorId], references: [id], onDelete: Cascade)
+  city       String?
+  region     String?
+  country    String?
+  latitude   Float?
+  longitude  Float?
+  accuracy   String   @default("IP-estimated")
+  ipHash     String?
+  createdAt  DateTime @default(now())
+  @@index([visitorId, createdAt])
+}
+
+model Room {
+  id        String    @id @default(cuid())
+  name      String
+  isGlobal  Boolean   @default(false)
+  createdAt DateTime  @default(now())
+  messages  Message[]
+  members   RoomMember[]
+}
+
+model Message {
+  id        String   @id @default(cuid())
+  roomId    String
+  room      Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  body      String
+  createdAt DateTime @default(now())
+  @@index([roomId, createdAt])
+}
+
+
+model Friendship {
+  id          String   @id @default(cuid())
+  senderId    String
+  receiverId  String
+  status      String   @default("ACCEPTED")
+  createdAt   DateTime @default(now())
+  sender      User     @relation("FriendshipSender", fields: [senderId], references: [id], onDelete: Cascade)
+  receiver    User     @relation("FriendshipReceiver", fields: [receiverId], references: [id], onDelete: Cascade)
+  @@unique([senderId, receiverId])
+  @@index([receiverId, status])
+}
+
+model RoomMember {
+  id        String   @id @default(cuid())
+  roomId    String
+  userId    String
+  joinedAt  DateTime @default(now())
+  room      Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@unique([roomId, userId])
+  @@index([userId])
+}

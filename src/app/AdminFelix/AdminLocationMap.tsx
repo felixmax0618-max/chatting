@@ -17,6 +17,7 @@ type Location = {
 type VisitorPoint = {
   id: string;
   displayName: string;
+  user?: { id: string; username: string } | null;
   online: boolean;
   lastSeen?: string;
   locations?: Location[];
@@ -30,6 +31,8 @@ export default function AdminLocationMap({
   const container = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const markersRef = useRef<Map<string, maplibregl.Marker>>(new Map());
+  const visitorsRef = useRef(visitors);
+  visitorsRef.current = visitors;
 
   const [selected, setSelected] = useState<VisitorPoint | null>(null);
   const [mapReady, setMapReady] = useState(false);
@@ -100,16 +103,40 @@ export default function AdminLocationMap({
       let marker = markersRef.current.get(visitor.id);
 
       if (!marker) {
-        const element = document.createElement("button");
-        element.type = "button";
-        element.title = visitor.displayName;
+        const element = document.createElement("div");
+        element.style.position = "relative";
         element.style.width = "22px";
         element.style.height = "22px";
-        element.style.borderRadius = "50% 50% 50% 0";
-        element.style.transform = "rotate(-45deg)";
-        element.style.border = "3px solid white";
-        element.style.boxShadow = "0 2px 12px #0009";
         element.style.cursor = "pointer";
+
+        const pin = document.createElement("span");
+        pin.style.position = "absolute";
+        pin.style.left = "0";
+        pin.style.bottom = "0";
+        pin.style.width = "22px";
+        pin.style.height = "22px";
+        pin.style.borderRadius = "50% 50% 50% 0";
+        pin.style.transform = "rotate(-45deg)";
+        pin.style.border = "3px solid white";
+        pin.style.boxShadow = "0 2px 12px #0009";
+
+        const label = document.createElement("span");
+        label.style.position = "absolute";
+        label.style.left = "28px";
+        label.style.top = "-5px";
+        label.style.padding = "3px 7px";
+        label.style.borderRadius = "5px";
+        label.style.background = "#101a2a";
+        label.style.border = "1px solid #52627a";
+        label.style.color = "white";
+        label.style.fontSize = "11px";
+        label.style.fontWeight = "700";
+        label.style.whiteSpace = "nowrap";
+        label.style.pointerEvents = "none";
+        label.textContent = visitor.user?.username || visitor.displayName;
+
+        element.append(pin, label);
+        element.title = visitor.user?.username || visitor.displayName;
 
         marker = new maplibregl.Marker({
           element,
@@ -120,9 +147,14 @@ export default function AdminLocationMap({
 
         element.addEventListener("click", (event) => {
           event.stopPropagation();
-          setSelected(
-            visitors.find((item) => item.id === visitor.id) || visitor
+
+          const currentVisitor = visitorsRef.current.find(
+            (item) => item.id === visitor.id
           );
+
+          if (currentVisitor) {
+            setSelected(currentVisitor);
+          }
         });
 
         markersRef.current.set(visitor.id, marker);
@@ -131,11 +163,17 @@ export default function AdminLocationMap({
       marker.setLngLat([loc.longitude!, loc.latitude!]);
 
       const element = marker.getElement();
-      element.style.backgroundColor = visitor.online
-        ? "#16c784"
-        : "#8793a8";
-
-      element.title = `${visitor.displayName} - ${
+      const pin = element.querySelector("span");
+      const label = element.querySelectorAll("span")[1];
+      if (pin) {
+        (pin as HTMLElement).style.backgroundColor = visitor.online
+          ? "#16c784"
+          : "#8793a8";
+      }
+      if (label) {
+        label.textContent = visitor.user?.username || visitor.displayName;
+      }
+      element.title = `${visitor.user?.username || visitor.displayName} - ${
         visitor.online ? "Online" : "Offline"
       }`;
     });
@@ -156,9 +194,11 @@ export default function AdminLocationMap({
   function focusVisitor(visitor: VisitorPoint) {
     const loc = latestLocation(visitor);
     const map = mapRef.current;
-    if (!loc || !map) return;
 
     setSelected(visitor);
+
+    if (!loc || !map) return;
+
     map.flyTo({
       center: [loc.longitude!, loc.latitude!],
       zoom: Math.max(map.getZoom(), 8),
@@ -233,7 +273,7 @@ export default function AdminLocationMap({
               </div>
 
               <h2 style={{ marginBottom: "8px" }}>
-                {selected.displayName}
+                {selected.user?.username || selected.displayName}
               </h2>
 
               <p>
@@ -342,7 +382,6 @@ export default function AdminLocationMap({
               <button
                 key={visitor.id}
                 onClick={() => focusVisitor(visitor)}
-                disabled={!loc}
                 style={{
                   textAlign: "left",
                   padding: "10px",
@@ -350,8 +389,8 @@ export default function AdminLocationMap({
                   border: "1px solid #34445a",
                   background: "#172438",
                   color: "#fff",
-                  cursor: loc ? "pointer" : "not-allowed",
-                  opacity: loc ? 1 : 0.55,
+                  cursor: "pointer",
+                  opacity: 1,
                 }}
               >
                 <span
@@ -364,7 +403,7 @@ export default function AdminLocationMap({
                     background: visitor.online ? "#16c784" : "#8793a8",
                   }}
                 />
-                {visitor.displayName}
+                {visitor.user?.username || visitor.displayName}
                 <small
                   style={{
                     display: "block",
@@ -374,7 +413,7 @@ export default function AdminLocationMap({
                 >
                   {loc
                     ? [loc.city, loc.country].filter(Boolean).join(", ")
-                    : "Location unavailable"}
+                    : "No location recorded"}
                 </small>
               </button>
             );

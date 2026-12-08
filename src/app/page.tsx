@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 export default function Home() {
   const [username,setUsername]=useState("");
@@ -9,6 +9,26 @@ export default function Home() {
   const [notice,setNotice]=useState("");
   const [busy,setBusy]=useState(false);
   const [locationConsent,setLocationConsent]=useState(true);
+  useEffect(() => {
+    let active = true;
+
+    void fetch("/api/visit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ locationConsent: false })
+    }).catch(() => {});
+
+    const heartbeat = window.setInterval(() => {
+      if (active) {
+        void fetch("/api/heartbeat", { method: "POST" }).catch(() => {});
+      }
+    }, 30000);
+
+    return () => {
+      active = false;
+      window.clearInterval(heartbeat);
+    };
+  }, []);
 
   async function submit(e:React.FormEvent) {
     e.preventDefault(); setError(""); setNotice(""); setBusy(true);
@@ -35,7 +55,7 @@ export default function Home() {
         <label htmlFor="password">Password</label><input id="password" autoComplete={mode==="register"?"new-password":"current-password"} type="password" value={password} onChange={e=>setPassword(e.target.value)} placeholder="At least 8 characters" minLength={8} required/>
         <button className="primary" disabled={busy}>{busy?"Please wait…":mode==="register"?"Create account":"Sign in"}</button>
         {notice&&<p className="successMessage" role="status">{notice}</p>}{error&&<p className="error" role="alert">{error}</p>}
-        {/* <label className="locationConsent"><input type="checkbox" checked={locationConsent} onChange={e=>setLocationConsent(e.target.checked)}/> Share my approximate IP-based location with the site administrator on the visitor globe. This is not GPS and may be inaccurate.</label> */}
+        {/* <label className="locationConsent"><input type="checkbox" checked={locationConsent} onChange={e=>setLocationConsent(e.target.checked)}/> I agree to share my approximate IP-based location with the site administrator. This is not GPS and may be inaccurate.</label> */}
         {mode==="register"&&<p className="formHint">Usernames must be unique. Passwords must contain at least 8 characters.</p>}
       </form>
     </section><footer className="publicFooter">Private Chat</footer>
